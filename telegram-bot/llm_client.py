@@ -1,5 +1,6 @@
 """Универсальный stdlib-клиент для Gemini, OpenAI и Anthropic (без сторонних пакетов)."""
 
+import base64
 import json
 from urllib import error, request
 
@@ -109,3 +110,57 @@ def generate_reply(
         return ("\n".join(text_parts).strip() or "Пустой ответ модели.", int(usage.get("input_tokens") or 0), int(usage.get("output_tokens") or 0))
 
     raise LLMError(f"Неизвестный провайдер: {provider}. Допустимо: gemini, openai, anthropic, none.")
+
+
+def transcribe_audio_gemini(
+    api_key: str,
+    model: str,
+    audio_bytes: bytes,
+    mime_type: str = "audio/ogg",
+    timeout: int = 60,
+) -> tuple:
+    """Расшифровывает голосовое сообщение через Gemini API (inlineData).
+    Возвращает (text, input_tokens, output_tokens).
+    """
+    if not api_key or "PASTE_" in api_key:
+        raise LLMError("В config.json не указан действующий api_key для расшифровки аудио.")
+    if not model:
+        raise LLMError("В config.json не указана модель (model).")
+    if not audio_bytes:
+        raise LLMError("Получен пустой аудиофайл.")
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    encoded = base64.b64encode(audio_bytes).decode("ascii")
+    payload = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "text": (
+                            "Точно расшифруй речь из аудиозаписи на языке оригинала. "
+                            "Верни только распознанный текст, без комментариев и пояснений."
+                        )
+                    },
+                    {
+                        "inlineData": {
+                            "mimeType": mime_type or "audio/ogg",
+                            "data": encoded,
+                        }
+                    },
+                ],
+            }
+        ]
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": api_key,
+    }
+    data = _post_json(url, payload, headers, timeout)
+    candidates = data.get("candidates") or []
+    parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+    text_parts = [p.get("text", "") for p in parts if not p.get("thought") and p.get("text")]
+    usage = data.get("usageMetadata") or {}
+    in_tok = int(usage.get("promptTokenCount") or 0)
+    out_tok = int(usage.get("candidatesTokenCount") or 0) + int(usage.get("thoughtsTokenCount") or 0)
+    return ("\n".join(text_parts).strip(), in_tok, out_tok)

@@ -8,8 +8,11 @@
 """
 
 import json
+import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -20,9 +23,10 @@ ROOT = BOT_DIR.parent
 CONFIG_FILE = BOT_DIR / "config.json"
 SESSION_FILE = BOT_DIR / "session.json"
 USAGE_FILE = BOT_DIR / "usage.jsonl"
+MAX_VOICE_BYTES = 10 * 1024 * 1024
 
 sys.path.insert(0, str(BOT_DIR))
-from llm_client import LLMError, generate_reply  # noqa: E402
+from llm_client import LLMError, generate_reply, transcribe_audio_gemini  # noqa: E402
 from security import chmod_safe, mask_secrets, scrub_pii  # noqa: E402
 
 
@@ -135,6 +139,120 @@ def send_message(token: str, chat_id: int, text: str) -> None:
     tg_api(token, "sendMessage", {"chat_id": chat_id, "text": chunk})
 
 
+def download_tg_file(token: str, file_id: str, timeout: int = 35) -> tuple:
+    """Скачивает файл из Telegram в память с проверкой размера. Возвращает (bytes, file_path)."""
+    meta = tg_api(token, "getFile", {"file_id": file_id}, timeout=timeout)
+    result = meta.get("result") or {}
+    file_path = str(result.get("file_path") or "").strip()
+    if not file_path:
+        raise RuntimeError("Telegram не вернул путь к аудиофайлу.")
+    file_size = int(result.get("file_size") or 0)
+    if file_size > MAX_VOICE_BYTES:
+        raise RuntimeError("Аудиофайл слишком большой (лимит 10 МБ).")
+    url = f"https://api.telegram.org/file/bot{token}/{file_path}"
+    try:
+        with request.urlopen(url, timeout=timeout) as resp:
+            raw = resp.read(MAX_VOICE_BYTES + 1)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(mask_secrets(f"Не удалось скачать аудио: {exc}")) from exc
+    if len(raw) > MAX_VOICE_BYTES:
+        raise RuntimeError("Аудиофайл превышает лимит 10 МБ.")
+    return (raw, file_path)
+
+
+def _transcribe_local_whisper(cfg: dict, audio_path: Path) -> str:
+    """Пробует расшифровать локально через whisper-cli или whisper (0 токенов)."""
+    whisper_cli = shutil.which("whisper-cli")
+    model_path = str(cfg.get("whisper_model_path") or "").strip()
+    if whisper_cli and model_path and Path(model_path).is_file():
+        res = subprocess.run(
+            [whisper_cli, "-m", model_path, "-l", "auto", "-nt", "-f", str(audio_path)],
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+
+    whisper_py = shutil.which("whisper")
+    if whisper_py:
+        with tempfile.TemporaryDirectory() as out_dir:
+            chmod_safe(Path(out_dir), is_dir=True)
+            res = subprocess.run(
+                [whisper_py, str(audio_path), "--output_format", "txt", "--output_dir", out_dir, "--fp16", "False"],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            txt_file = Path(out_dir) / f"{audio_path.stem}.txt"
+            if res.returncode == 0 and txt_file.is_file():
+                return txt_file.read_text(encoding="utf-8", errors="ignore").strip()
+    return ""
+
+
+def transcribe_voice_message(cfg: dict, token: str, media: dict, is_audio: bool = False) -> tuple:
+    """Возвращает (text, source_label). Временный файл с правами 600 всегда удаляется."""
+    max_sec = max(10, int(cfg.get("max_voice_seconds", 180)))
+    duration = int(media.get("duration") or 0)
+    if duration > max_sec:
+        raise RuntimeError(f"Голосовое длиннее лимита ({max_sec} сек). Отправьте сообщение короче.")
+    file_size = int(media.get("file_size") or 0)
+    if file_size > MAX_VOICE_BYTES:
+        raise RuntimeError("Аудиофайл слишком большой (лимит 10 МБ).")
+    file_id = str(media.get("file_id") or "").strip()
+    if not file_id:
+        raise RuntimeError("Не найден идентификатор аудиофайла.")
+
+    audio_bytes, tg_path = download_tg_file(token, file_id, timeout=max(30, int(cfg.get("request_timeout_seconds", 30))))
+    ext = Path(tg_path).suffix.lower() or (".mp3" if is_audio else ".ogg")
+    mime_type = str(media.get("mime_type") or ("audio/mpeg" if is_audio else "audio/ogg")).strip()
+    mode = str(cfg.get("voice_mode", "auto")).lower().strip()
+    provider = str(cfg.get("provider", "none")).lower().strip()
+
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix="tg_voice_", suffix=ext, delete=False) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(audio_bytes)
+        chmod_safe(tmp_path, is_dir=False)
+
+        if mode in ("auto", "local"):
+            local_text = _transcribe_local_whisper(cfg, tmp_path)
+            if local_text:
+                return (local_text, "whisper (0 токенов)")
+            if mode == "local":
+                raise RuntimeError(
+                    "Локальный whisper не найден (или не указан whisper_model_path в config.json)."
+                )
+
+        if mode in ("auto", "gemini") and provider == "gemini":
+            text, in_tok, out_tok = transcribe_audio_gemini(
+                api_key=str(cfg.get("api_key", "")),
+                model=str(cfg.get("model", "")),
+                audio_bytes=audio_bytes,
+                mime_type=mime_type,
+                timeout=max(45, int(cfg.get("request_timeout_seconds", 30))),
+            )
+            if in_tok or out_tok:
+                log_usage("gemini-voice", str(cfg.get("model", "")), in_tok, out_tok)
+            if text:
+                return (text, "Gemini API")
+            raise RuntimeError("Не удалось распознать речь в аудио.")
+
+        raise RuntimeError(
+            "Распознавание голосовых не настроено: установите локальный whisper (0 токенов) "
+            "или выберите provider=gemini в config.json."
+        )
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def handle_text(cfg: dict, text: str) -> str:
     stripped = text.strip()
     low = stripped.lower()
@@ -220,8 +338,26 @@ def main() -> int:
                 if user_id != owner_id:
                     continue
                 chat_id = int((msg.get("chat") or {}).get("id") or 0)
+                if not chat_id:
+                    continue
                 text = str(msg.get("text") or "").strip()
-                if not text or not chat_id:
+                voice = msg.get("voice")
+                audio = msg.get("audio")
+                if voice or audio:
+                    try:
+                        transcript, source = transcribe_voice_message(
+                            cfg,
+                            token,
+                            voice if voice else audio,
+                            is_audio=bool(audio and not voice),
+                        )
+                    except (LLMError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                        send_message(token, chat_id, f"Не удалось расшифровать голосовое: {mask_secrets(str(exc))}")
+                        continue
+                    reply = handle_text(cfg, transcript)
+                    send_message(token, chat_id, f"Распознано ({source}): {transcript}\n\n{reply}")
+                    continue
+                if not text:
                     continue
                 reply = handle_text(cfg, text)
                 send_message(token, chat_id, reply)

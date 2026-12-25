@@ -6,5 +6,8 @@
   "model": "gemini-2.5-flash",
   "max_history_messages": 10,
   "scrub_pii_before_ai": true,
+  "voice_mode": "auto",
+  "max_voice_seconds": 180,
+  "whisper_model_path": "",
   "request_timeout_seconds": 30
 }
