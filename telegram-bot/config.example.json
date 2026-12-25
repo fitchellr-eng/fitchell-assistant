@@ -5,8 +5,13 @@
   "api_key": "PASTE_YOUR_AI_API_KEY",
   "model": "gemini-2.5-flash",
   "max_history_messages": 10,
+  "session_gap_hours": 6,
+  "save_dialog_log": true,
   "scrub_pii_before_ai": true,
   "voice_mode": "auto",
+  "voice_provider": "",
+  "voice_api_key": "",
+  "voice_model": "gpt-transcribe",
   "max_voice_seconds": 180,
   "whisper_model_path": "",
   "request_timeout_seconds": 30
