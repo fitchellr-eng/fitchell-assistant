@@ -1,0 +1,31 @@
+{
+  "timezone": "Europe/Moscow",
+  "logical_day_start_hour": 6,
+  "quiet_hours": {
+    "start": "22:00",
+    "end": "08:00"
+  },
+  "daily": [
+    {
+      "id": "morning_plan",
+      "time": "08:30",
+      "enabled": true,
+      "type": "ivy_lee_show",
+      "note": "Утренний план по методу Айви Ли (0 токенов)"
+    },
+    {
+      "id": "evening_review",
+      "time": "20:30",
+      "enabled": true,
+      "type": "ivy_lee_review",
+      "note": "Вечерний итог дня и выбор 6 задач на завтра (0 токенов)"
+    },
+    {
+      "id": "health_checkin",
+      "time": "21:00",
+      "enabled": false,
+      "type": "health_summary",
+      "note": "Короткая сводка записей из журнала здоровья за день (0 токенов)"
+    }
+  ]
+}
