@@ -173,6 +173,8 @@ def status_summary(cfg: dict) -> str:
         f"Режим голосовых: {voice_mode} (провайдер: {voice_provider})\n"
         f"Локальный whisper: {whisper_state}\n"
         f"Обезличивание перед ИИ: {'вкл' if cfg.get('scrub_pii_before_ai', True) else 'выкл'}\n"
+        f"Журнал диалогов (dialog/): {'вкл' if cfg.get('save_dialog_log', False) else 'выкл'}\n"
+        f"Только личный чат (private): да\n"
         f"Личная память MEMORY.md: {mem_state}\n"
         f"Сообщений в текущей сессии: {len(hist)}"
     )
@@ -436,11 +438,26 @@ def handle_text(cfg: dict, text: str, image_bytes: bytes = None, image_mime: str
     save_session(history, max_items)
     if in_tok or out_tok:
         log_usage(provider, model, in_tok, out_tok)
-    if cfg.get("save_dialog_log", True):
+    if cfg.get("save_dialog_log", False):
         label = "[фото] " + user_text if image_bytes else user_text
         append_dialog_log("Владелец", label)
         append_dialog_log("Помощник", reply)
     return reply
+
+
+def should_handle_message(msg: dict, owner_id: int) -> bool:
+    """Разрешает обработку только личных сообщений от владельца (chat.type == 'private')."""
+    if not isinstance(msg, dict) or owner_id <= 0:
+        return False
+    from_user = msg.get("from") or {}
+    chat = msg.get("chat") or {}
+    try:
+        user_id = int(from_user.get("id") or 0)
+        chat_id = int(chat.get("id") or 0)
+    except (TypeError, ValueError):
+        return False
+    chat_type = str(chat.get("type") or "").strip().lower()
+    return user_id == owner_id and chat_id == owner_id and chat_type == "private"
 
 
 def _image_mime_from_path(file_path: str) -> str:
@@ -468,13 +485,9 @@ def main() -> int:
                 for upd in data.get("result") or []:
                     offset = max(offset, int(upd.get("update_id", 0)) + 1)
                     msg = upd.get("message") or {}
-                    from_user = msg.get("from") or {}
-                    user_id = int(from_user.get("id") or 0)
-                    if user_id != owner_id:
+                    if not should_handle_message(msg, owner_id):
                         continue
                     chat_id = int((msg.get("chat") or {}).get("id") or 0)
-                    if not chat_id:
-                        continue
 
                     voice = msg.get("voice")
                     audio = msg.get("audio")

@@ -6,7 +6,7 @@
   "model": "gemini-2.5-flash",
   "max_history_messages": 10,
   "session_gap_hours": 6,
-  "save_dialog_log": true,
+  "save_dialog_log": false,
   "scrub_pii_before_ai": true,
   "voice_mode": "auto",
   "voice_provider": "",
